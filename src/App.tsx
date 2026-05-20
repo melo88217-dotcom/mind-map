@@ -1,0 +1,1000 @@
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+
+type ThemeName = "calm" | "forest" | "sunset" | "ink";
+
+type MindNode = {
+  id: string;
+  text: string;
+  x: number;
+  y: number;
+  color: string;
+  tags: string[];
+  notes: string;
+  collapsed: boolean;
+  children: MindNode[];
+};
+
+type LegacyMindDocument = {
+  version: 1;
+  title?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  theme?: ThemeName;
+  root?: MindNode;
+  roots?: MindNode[];
+};
+
+type MindDocument = {
+  version: 1;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  theme: ThemeName;
+  roots: MindNode[];
+};
+
+type Viewport = {
+  x: number;
+  y: number;
+  scale: number;
+};
+
+type NodePosition = {
+  x: number;
+  y: number;
+};
+
+type SelectionBox = {
+  start: NodePosition;
+  current: NodePosition;
+};
+
+type AppState = {
+  document: MindDocument;
+  selectedNodeId: string;
+  selectedNodeIds: string[];
+  viewport: Viewport;
+  past: MindDocument[];
+  future: MindDocument[];
+  dirty: boolean;
+  fileName: string;
+};
+
+type FileHandle = {
+  createWritable: () => Promise<{ write: (data: string) => Promise<void>; close: () => Promise<void> }>;
+  name?: string;
+};
+
+type Action =
+  | { type: "new_document" }
+  | { type: "load_document"; document: MindDocument; fileName: string }
+  | { type: "mark_saved"; fileName?: string }
+  | { type: "select_node"; nodeId: string }
+  | { type: "select_nodes"; nodeIds: string[] }
+  | { type: "set_title"; title: string }
+  | { type: "set_theme"; theme: ThemeName }
+  | { type: "add_root" }
+  | { type: "add_child"; parentId: string }
+  | { type: "add_sibling"; nodeId: string }
+  | { type: "delete_node"; nodeId: string }
+  | { type: "delete_nodes"; nodeIds: string[] }
+  | { type: "update_node"; nodeId: string; patch: Partial<Omit<MindNode, "id" | "children">> }
+  | { type: "move_node"; nodeId: string; x: number; y: number; trackHistory?: boolean }
+  | { type: "move_nodes"; positions: Record<string, NodePosition>; trackHistory?: boolean }
+  | { type: "commit_drag"; before: MindDocument }
+  | { type: "toggle_collapse"; nodeId: string }
+  | { type: "auto_layout" }
+  | { type: "undo" }
+  | { type: "redo" }
+  | { type: "set_viewport"; viewport: Viewport };
+
+const NODE_WIDTH = 168;
+const NODE_HEIGHT = 72;
+const ROOT_GAP = 220;
+const colorChoices = ["#2563eb", "#0891b2", "#16a34a", "#ca8a04", "#dc2626", "#9333ea", "#475569"];
+
+const themes: Record<ThemeName, { label: string; accent: string; background: string; grid: string }> = {
+  calm: { label: "静蓝", accent: "#2563eb", background: "#f7fafc", grid: "#dbe7f3" },
+  forest: { label: "森绿", accent: "#16834a", background: "#f6fbf7", grid: "#d8eadc" },
+  sunset: { label: "暖橙", accent: "#c2410c", background: "#fff8f1", grid: "#efd9c3" },
+  ink: { label: "墨色", accent: "#334155", background: "#f8fafc", grid: "#d8dee8" },
+};
+
+function createId() {
+  return crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
+}
+
+function createNode(text: string, x: number, y: number, color = "#2563eb"): MindNode {
+  return {
+    id: createId(),
+    text,
+    x,
+    y,
+    color,
+    tags: [],
+    notes: "",
+    collapsed: false,
+    children: [],
+  };
+}
+
+function createStarterRoot(): MindNode {
+  const root = createNode("中心主题", 0, 0);
+  root.children = [createNode("分支想法", 280, -120, "#0891b2"), createNode("待办计划", 280, 120, "#16a34a")];
+  return root;
+}
+
+function createDocument(): MindDocument {
+  return {
+    version: 1,
+    title: "未命名思维导图",
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    theme: "calm",
+    roots: [createStarterRoot()],
+  };
+}
+
+function touch(document: MindDocument): MindDocument {
+  return { ...document, updatedAt: new Date().toISOString() };
+}
+
+function cloneDocument(document: MindDocument): MindDocument {
+  return JSON.parse(JSON.stringify(document)) as MindDocument;
+}
+
+function findNodeInTree(node: MindNode, nodeId: string): MindNode | null {
+  if (node.id === nodeId) return node;
+  for (const child of node.children) {
+    const found = findNodeInTree(child, nodeId);
+    if (found) return found;
+  }
+  return null;
+}
+
+function findNode(roots: MindNode[], nodeId: string): MindNode | null {
+  for (const root of roots) {
+    const found = findNodeInTree(root, nodeId);
+    if (found) return found;
+  }
+  return null;
+}
+
+function isRootNode(roots: MindNode[], nodeId: string) {
+  return roots.some((root) => root.id === nodeId);
+}
+
+function updateNodeTree(node: MindNode, nodeId: string, updater: (node: MindNode) => MindNode): MindNode {
+  if (node.id === nodeId) return updater(node);
+  return { ...node, children: node.children.map((child) => updateNodeTree(child, nodeId, updater)) };
+}
+
+function updateRoots(roots: MindNode[], nodeId: string, updater: (node: MindNode) => MindNode) {
+  return roots.map((root) => updateNodeTree(root, nodeId, updater));
+}
+
+function updateNodesByPosition(node: MindNode, positions: Record<string, NodePosition>): MindNode {
+  const position = positions[node.id];
+  const children = node.children.map((child) => updateNodesByPosition(child, positions));
+  return position ? { ...node, ...position, children } : { ...node, children };
+}
+
+function removeNodeFromTree(node: MindNode, nodeId: string): MindNode {
+  return {
+    ...node,
+    children: node.children.filter((child) => child.id !== nodeId).map((child) => removeNodeFromTree(child, nodeId)),
+  };
+}
+
+function removeNodesFromTree(node: MindNode, nodeIds: Set<string>): MindNode {
+  return {
+    ...node,
+    children: node.children.filter((child) => !nodeIds.has(child.id)).map((child) => removeNodesFromTree(child, nodeIds)),
+  };
+}
+
+function addSiblingInTree(node: MindNode, nodeId: string, sibling: MindNode): MindNode {
+  const index = node.children.findIndex((child) => child.id === nodeId);
+  if (index >= 0) {
+    const children = [...node.children];
+    children.splice(index + 1, 0, sibling);
+    return { ...node, children };
+  }
+  return { ...node, children: node.children.map((child) => addSiblingInTree(child, nodeId, sibling)) };
+}
+
+function nextRootPosition(roots: MindNode[]) {
+  const allNodes = flattenVisible(roots);
+  const maxY = allNodes.length ? Math.max(...allNodes.map((node) => node.y)) : 0;
+  return { x: 0, y: maxY + ROOT_GAP };
+}
+
+function layoutTree(node: MindNode, depth = 0, cursor = { y: 0 }): MindNode {
+  const x = depth * 280;
+  if (node.collapsed || node.children.length === 0) {
+    const laid = { ...node, x, y: cursor.y };
+    cursor.y += 120;
+    return laid;
+  }
+
+  const start = cursor.y;
+  const children = node.children.map((child) => layoutTree(child, depth + 1, cursor));
+  const end = cursor.y - 120;
+  return { ...node, x, y: (start + end) / 2, children };
+}
+
+function layoutRoots(roots: MindNode[]) {
+  const cursor = { y: 0 };
+  return roots.map((root) => {
+    const laid = layoutTree(root, 0, cursor);
+    cursor.y += ROOT_GAP;
+    return laid;
+  });
+}
+
+function flattenTree(node: MindNode, parentId?: string, nodes: Array<MindNode & { parentId?: string }> = []) {
+  nodes.push({ ...node, parentId });
+  if (!node.collapsed) {
+    node.children.forEach((child) => flattenTree(child, node.id, nodes));
+  }
+  return nodes;
+}
+
+function flattenVisible(roots: MindNode[]) {
+  return roots.flatMap((root) => flattenTree(root));
+}
+
+function collectTreeLinks(node: MindNode, links: Array<{ from: MindNode; to: MindNode }> = []) {
+  if (!node.collapsed) {
+    node.children.forEach((child) => {
+      links.push({ from: node, to: child });
+      collectTreeLinks(child, links);
+    });
+  }
+  return links;
+}
+
+function collectLinks(roots: MindNode[]) {
+  return roots.flatMap((root) => collectTreeLinks(root));
+}
+
+function normalizeDocument(value: unknown): MindDocument {
+  const parsed = value as LegacyMindDocument;
+  const roots = parsed.roots?.length ? parsed.roots : parsed.root ? [parsed.root] : [];
+  if (!parsed || parsed.version !== 1 || roots.length === 0) {
+    throw new Error("不是有效的思维导图文档");
+  }
+  return {
+    version: 1,
+    title: parsed.title || "未命名思维导图",
+    createdAt: parsed.createdAt || new Date().toISOString(),
+    updatedAt: parsed.updatedAt || new Date().toISOString(),
+    theme: parsed.theme && themes[parsed.theme] ? parsed.theme : "calm",
+    roots,
+  };
+}
+
+function truncateText(text: string, maxLength: number) {
+  return text.length > maxLength ? `${text.slice(0, maxLength - 1)}...` : text;
+}
+
+function normalizeBox(box: SelectionBox) {
+  return {
+    minX: Math.min(box.start.x, box.current.x),
+    maxX: Math.max(box.start.x, box.current.x),
+    minY: Math.min(box.start.y, box.current.y),
+    maxY: Math.max(box.start.y, box.current.y),
+  };
+}
+
+function nodeIntersectsBox(node: MindNode, box: ReturnType<typeof normalizeBox>) {
+  const left = node.x - NODE_WIDTH / 2;
+  const right = node.x + NODE_WIDTH / 2;
+  const top = node.y - NODE_HEIGHT / 2;
+  const bottom = node.y + NODE_HEIGHT / 2;
+  return right >= box.minX && left <= box.maxX && bottom >= box.minY && top <= box.maxY;
+}
+
+function pushHistory(state: AppState, nextDocument: MindDocument, selectedNodeId = state.selectedNodeId): AppState {
+  return {
+    ...state,
+    document: touch(nextDocument),
+    selectedNodeId,
+    selectedNodeIds: [selectedNodeId],
+    past: [...state.past.slice(-80), cloneDocument(state.document)],
+    future: [],
+    dirty: true,
+  };
+}
+
+function reducer(state: AppState, action: Action): AppState {
+  switch (action.type) {
+    case "new_document": {
+      const document = createDocument();
+      return {
+        ...state,
+        document,
+        selectedNodeId: document.roots[0].id,
+        selectedNodeIds: [document.roots[0].id],
+        viewport: { x: 220, y: 260, scale: 1 },
+        past: [],
+        future: [],
+        dirty: false,
+        fileName: "未命名.mindmap.json",
+      };
+    }
+    case "load_document":
+      return {
+        ...state,
+        document: action.document,
+        selectedNodeId: action.document.roots[0].id,
+        selectedNodeIds: [action.document.roots[0].id],
+        viewport: { x: 220, y: 260, scale: 1 },
+        past: [],
+        future: [],
+        dirty: false,
+        fileName: action.fileName,
+      };
+    case "mark_saved":
+      return { ...state, dirty: false, fileName: action.fileName || state.fileName };
+    case "select_node":
+      return { ...state, selectedNodeId: action.nodeId, selectedNodeIds: [action.nodeId] };
+    case "select_nodes": {
+      const selectedNodeId = action.nodeIds[0] || state.selectedNodeId;
+      return { ...state, selectedNodeId, selectedNodeIds: action.nodeIds.length ? action.nodeIds : [selectedNodeId] };
+    }
+    case "set_title":
+      return pushHistory(state, { ...state.document, title: action.title });
+    case "set_theme":
+      return pushHistory(state, { ...state.document, theme: action.theme });
+    case "add_root": {
+      const position = nextRootPosition(state.document.roots);
+      const root = createNode(`中心主题 ${state.document.roots.length + 1}`, position.x, position.y, colorChoices[state.document.roots.length % colorChoices.length]);
+      return pushHistory(state, { ...state.document, roots: [...state.document.roots, root] }, root.id);
+    }
+    case "add_child": {
+      const parent = findNode(state.document.roots, action.parentId);
+      if (!parent) return state;
+      const child = createNode("新节点", parent.x + 280, parent.y + Math.max(parent.children.length, 0) * 100 - 40, parent.color);
+      const roots = updateRoots(state.document.roots, action.parentId, (node) => ({
+        ...node,
+        collapsed: false,
+        children: [...node.children, child],
+      }));
+      return pushHistory(state, { ...state.document, roots }, child.id);
+    }
+    case "add_sibling": {
+      if (isRootNode(state.document.roots, action.nodeId)) {
+        return reducer(state, { type: "add_root" });
+      }
+      const current = findNode(state.document.roots, action.nodeId);
+      if (!current) return state;
+      const sibling = createNode("同级节点", current.x, current.y + 110, current.color);
+      const roots = state.document.roots.map((root) => addSiblingInTree(root, action.nodeId, sibling));
+      return pushHistory(state, { ...state.document, roots }, sibling.id);
+    }
+    case "delete_node": {
+      if (isRootNode(state.document.roots, action.nodeId)) {
+        if (state.document.roots.length <= 1) return state;
+        const roots = state.document.roots.filter((root) => root.id !== action.nodeId);
+        return pushHistory(state, { ...state.document, roots }, roots[0].id);
+      }
+      const roots = state.document.roots.map((root) => removeNodeFromTree(root, action.nodeId));
+      return pushHistory(state, { ...state.document, roots }, state.document.roots[0].id);
+    }
+    case "delete_nodes": {
+      const nodeIds = new Set(action.nodeIds);
+      const rootDeleteCount = state.document.roots.filter((root) => nodeIds.has(root.id)).length;
+      if (rootDeleteCount >= state.document.roots.length) {
+        return state;
+      }
+      const roots = state.document.roots
+        .filter((root) => !nodeIds.has(root.id))
+        .map((root) => removeNodesFromTree(root, nodeIds));
+      return pushHistory(state, { ...state.document, roots }, roots[0].id);
+    }
+    case "update_node": {
+      const roots = updateRoots(state.document.roots, action.nodeId, (node) => ({ ...node, ...action.patch }));
+      return pushHistory(state, { ...state.document, roots });
+    }
+    case "move_node": {
+      const roots = updateRoots(state.document.roots, action.nodeId, (node) => ({ ...node, x: action.x, y: action.y }));
+      const nextDocument = touch({ ...state.document, roots });
+      if (action.trackHistory === false) {
+        return { ...state, document: nextDocument, dirty: true };
+      }
+      return pushHistory(state, nextDocument);
+    }
+    case "move_nodes": {
+      const roots = state.document.roots.map((root) => updateNodesByPosition(root, action.positions));
+      const nextDocument = touch({ ...state.document, roots });
+      if (action.trackHistory === false) {
+        return { ...state, document: nextDocument, dirty: true };
+      }
+      return {
+        ...pushHistory(state, nextDocument, state.selectedNodeId),
+        selectedNodeIds: state.selectedNodeIds,
+      };
+    }
+    case "commit_drag": {
+      if (JSON.stringify(action.before.roots) === JSON.stringify(state.document.roots)) return state;
+      return { ...state, past: [...state.past.slice(-80), action.before], future: [], dirty: true };
+    }
+    case "toggle_collapse": {
+      const roots = updateRoots(state.document.roots, action.nodeId, (node) => ({ ...node, collapsed: !node.collapsed }));
+      return pushHistory(state, { ...state.document, roots });
+    }
+    case "auto_layout": {
+      const roots = layoutRoots(state.document.roots);
+      return pushHistory(state, { ...state.document, roots });
+    }
+    case "undo": {
+      const previous = state.past.at(-1);
+      if (!previous) return state;
+      return {
+        ...state,
+        document: previous,
+        past: state.past.slice(0, -1),
+        future: [cloneDocument(state.document), ...state.future],
+        selectedNodeId: findNode(previous.roots, state.selectedNodeId) ? state.selectedNodeId : previous.roots[0].id,
+        selectedNodeIds: [findNode(previous.roots, state.selectedNodeId) ? state.selectedNodeId : previous.roots[0].id],
+        dirty: true,
+      };
+    }
+    case "redo": {
+      const next = state.future[0];
+      if (!next) return state;
+      return {
+        ...state,
+        document: next,
+        past: [...state.past, cloneDocument(state.document)],
+        future: state.future.slice(1),
+        selectedNodeId: findNode(next.roots, state.selectedNodeId) ? state.selectedNodeId : next.roots[0].id,
+        selectedNodeIds: [findNode(next.roots, state.selectedNodeId) ? state.selectedNodeId : next.roots[0].id],
+        dirty: true,
+      };
+    }
+    case "set_viewport":
+      return { ...state, viewport: action.viewport };
+    default:
+      return state;
+  }
+}
+
+const initialDocument = createDocument();
+
+function App() {
+  const [state, dispatch] = useState<AppState>({
+    document: initialDocument,
+    selectedNodeId: initialDocument.roots[0].id,
+    selectedNodeIds: [initialDocument.roots[0].id],
+    viewport: { x: 220, y: 260, scale: 1 },
+    past: [],
+    future: [],
+    dirty: false,
+    fileName: "未命名.mindmap.json",
+  });
+  const [search, setSearch] = useState("");
+  const [status, setStatus] = useState("就绪");
+  const [selectionBox, setSelectionBox] = useState<SelectionBox | null>(null);
+  const [fileHandle, setFileHandle] = useState<FileHandle | null>(null);
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const openInputRef = useRef<HTMLInputElement | null>(null);
+  const dragRef = useRef<{
+    ids: string[];
+    startPointer: { x: number; y: number };
+    startNodes: Record<string, NodePosition>;
+    before: MindDocument;
+  } | null>(null);
+  const panRef = useRef<{ startPointer: { x: number; y: number }; startViewport: Viewport } | null>(null);
+  const selectionRef = useRef<SelectionBox | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  const visibleNodes = useMemo(() => flattenVisible(state.document.roots), [state.document.roots]);
+  const links = useMemo(() => collectLinks(state.document.roots), [state.document.roots]);
+  const selectedNode = findNode(state.document.roots, state.selectedNodeId);
+  const activeTheme = themes[state.document.theme];
+  const selectedIsRoot = isRootNode(state.document.roots, state.selectedNodeId);
+  const selectedNodeSet = useMemo(() => new Set(state.selectedNodeIds), [state.selectedNodeIds]);
+  const selectedRootCount = state.document.roots.filter((root) => selectedNodeSet.has(root.id)).length;
+  const canDeleteSelection = selectedRootCount < state.document.roots.length;
+  const searchResults = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    if (!query) return [];
+    return flattenVisible(state.document.roots).filter(
+      (node) =>
+        node.text.toLowerCase().includes(query) ||
+        node.notes.toLowerCase().includes(query) ||
+        node.tags.some((tag) => tag.toLowerCase().includes(query)),
+    );
+  }, [search, state.document.roots]);
+
+  const setState = (action: Action) => dispatch((current) => reducer(current, action));
+
+  function clientToWorld(clientX: number, clientY: number) {
+    const rect = svgRef.current?.getBoundingClientRect();
+    if (!rect) return { x: 0, y: 0 };
+    return {
+      x: (clientX - rect.left - state.viewport.x) / state.viewport.scale,
+      y: (clientY - rect.top - state.viewport.y) / state.viewport.scale,
+    };
+  }
+
+  async function writeDocument(handle?: FileHandle | null) {
+    const data = JSON.stringify(touch(state.document), null, 2);
+    if (handle) {
+      const writable = await handle.createWritable();
+      await writable.write(data);
+      await writable.close();
+      setState({ type: "mark_saved", fileName: handle.name || state.fileName });
+      setStatus("已保存到本地文件");
+      return;
+    }
+
+    const blob = new Blob([data], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = state.fileName || `${state.document.title}.mindmap.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    setState({ type: "mark_saved" });
+    setStatus("已下载 JSON 文档");
+  }
+
+  async function saveDocument(forcePicker = false) {
+    try {
+      const picker = (window as unknown as { showSaveFilePicker?: (options: object) => Promise<FileHandle> })
+        .showSaveFilePicker;
+      if ((forcePicker || !fileHandle) && picker) {
+        const handle = await picker({
+          suggestedName: `${state.document.title || "mind-map"}.mindmap.json`,
+          types: [{ description: "Mind Map JSON", accept: { "application/json": [".json"] } }],
+        });
+        setFileHandle(handle);
+        await writeDocument(handle);
+        return;
+      }
+      await writeDocument(fileHandle);
+    } catch (error) {
+      if ((error as Error).name !== "AbortError") {
+        setStatus((error as Error).message);
+      }
+    }
+  }
+
+  async function openWithPicker() {
+    try {
+      const picker = (window as unknown as { showOpenFilePicker?: (options: object) => Promise<FileHandle[]> })
+        .showOpenFilePicker;
+      if (!picker) {
+        openInputRef.current?.click();
+        return;
+      }
+      const [handle] = await picker({
+        multiple: false,
+        types: [{ description: "Mind Map JSON", accept: { "application/json": [".json"] } }],
+      });
+      const file = await (handle as unknown as { getFile: () => Promise<File> }).getFile();
+      const document = normalizeDocument(JSON.parse(await file.text()));
+      setFileHandle(handle);
+      setState({ type: "load_document", document, fileName: file.name });
+      setStatus(`已打开 ${file.name}`);
+    } catch (error) {
+      if ((error as Error).name !== "AbortError") {
+        setStatus((error as Error).message);
+      }
+    }
+  }
+
+  async function openFallback(file: File | undefined) {
+    if (!file) return;
+    try {
+      const document = normalizeDocument(JSON.parse(await file.text()));
+      setFileHandle(null);
+      setState({ type: "load_document", document, fileName: file.name });
+      setStatus(`已打开 ${file.name}`);
+    } catch (error) {
+      setStatus((error as Error).message);
+    }
+  }
+
+  function exportPng() {
+    const svg = svgRef.current;
+    if (!svg || !visibleNodes.length) return;
+    const bounds = visibleNodes.reduce(
+      (box, node) => ({
+        minX: Math.min(box.minX, node.x - NODE_WIDTH / 2),
+        minY: Math.min(box.minY, node.y - NODE_HEIGHT / 2),
+        maxX: Math.max(box.maxX, node.x + NODE_WIDTH / 2),
+        maxY: Math.max(box.maxY, node.y + NODE_HEIGHT / 2),
+      }),
+      { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity },
+    );
+    const padding = 90;
+    const clone = svg.cloneNode(true) as SVGSVGElement;
+    clone.setAttribute("width", String(bounds.maxX - bounds.minX + padding * 2));
+    clone.setAttribute("height", String(bounds.maxY - bounds.minY + padding * 2));
+    clone.setAttribute("viewBox", `${bounds.minX - padding} ${bounds.minY - padding} ${bounds.maxX - bounds.minX + padding * 2} ${bounds.maxY - bounds.minY + padding * 2}`);
+    clone.querySelector(".viewport-layer")?.removeAttribute("transform");
+
+    const serialized = new XMLSerializer().serializeToString(clone);
+    const image = new Image();
+    const svgBlob = new Blob([serialized], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(svgBlob);
+    image.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = image.width || 1200;
+      canvas.height = image.height || 800;
+      const context = canvas.getContext("2d");
+      if (!context) return;
+      context.fillStyle = activeTheme.background;
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0);
+      URL.revokeObjectURL(url);
+      const link = document.createElement("a");
+      link.href = canvas.toDataURL("image/png");
+      link.download = `${state.document.title || "mind-map"}.png`;
+      link.click();
+      setStatus("已导出 PNG 图片");
+    };
+    image.src = url;
+  }
+
+  function focusNode(node: MindNode) {
+    const rect = svgRef.current?.getBoundingClientRect();
+    setState({
+      type: "set_viewport",
+      viewport: {
+        scale: state.viewport.scale,
+        x: (rect?.width || 900) / 2 - node.x * state.viewport.scale,
+        y: (rect?.height || 600) / 2 - node.y * state.viewport.scale,
+      },
+    });
+    setState({ type: "select_node", nodeId: node.id });
+  }
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      const target = event.target as HTMLElement;
+      const isTyping = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        void saveDocument(event.shiftKey);
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "o") {
+        event.preventDefault();
+        void openWithPicker();
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "n") {
+        event.preventDefault();
+        setFileHandle(null);
+        setState({ type: "new_document" });
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        setState({ type: event.shiftKey ? "redo" : "undo" });
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "y") {
+        event.preventDefault();
+        setState({ type: "redo" });
+      } else if (!isTyping && event.key === "Tab") {
+        event.preventDefault();
+        setState({ type: "add_child", parentId: state.selectedNodeId });
+      } else if (!isTyping && event.key === "Enter") {
+        event.preventDefault();
+        setState({ type: "add_sibling", nodeId: state.selectedNodeId });
+      } else if (!isTyping && (event.key === "Delete" || event.key === "Backspace")) {
+        event.preventDefault();
+        setState({ type: "delete_nodes", nodeIds: state.selectedNodeIds });
+      } else if (!isTyping && event.key === "/") {
+        event.preventDefault();
+        searchRef.current?.focus();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [state.selectedNodeId, state.selectedNodeIds, state.viewport.scale, state.document, fileHandle]);
+
+  useEffect(() => {
+    function onPointerMove(event: PointerEvent) {
+      if (dragRef.current) {
+        const current = clientToWorld(event.clientX, event.clientY);
+        const start = clientToWorld(dragRef.current.startPointer.x, dragRef.current.startPointer.y);
+        const deltaX = current.x - start.x;
+        const deltaY = current.y - start.y;
+        const positions = Object.fromEntries(
+          dragRef.current.ids.map((id) => {
+            const startNode = dragRef.current?.startNodes[id];
+            return [id, { x: (startNode?.x || 0) + deltaX, y: (startNode?.y || 0) + deltaY }];
+          }),
+        );
+        setState({
+          type: "move_nodes",
+          positions,
+          trackHistory: false,
+        });
+      } else if (selectionRef.current) {
+        const nextBox = { ...selectionRef.current, current: clientToWorld(event.clientX, event.clientY) };
+        selectionRef.current = nextBox;
+        setSelectionBox(nextBox);
+      } else if (panRef.current) {
+        setState({
+          type: "set_viewport",
+          viewport: {
+            ...panRef.current.startViewport,
+            x: panRef.current.startViewport.x + event.clientX - panRef.current.startPointer.x,
+            y: panRef.current.startViewport.y + event.clientY - panRef.current.startPointer.y,
+          },
+        });
+      }
+    }
+
+    function onPointerUp() {
+      if (dragRef.current) {
+        setState({ type: "commit_drag", before: dragRef.current.before });
+        dragRef.current = null;
+      }
+      if (selectionRef.current) {
+        const selectedIds = visibleNodes
+          .filter((node) => nodeIntersectsBox(node, normalizeBox(selectionRef.current!)))
+          .map((node) => node.id);
+        if (selectedIds.length) {
+          setState({ type: "select_nodes", nodeIds: selectedIds });
+          setStatus(`已选中 ${selectedIds.length} 个节点`);
+        }
+        selectionRef.current = null;
+        setSelectionBox(null);
+      }
+      panRef.current = null;
+    }
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+    };
+  }, [state.viewport, visibleNodes]);
+
+  return (
+    <main className="app" style={{ "--accent": activeTheme.accent } as CSSProperties & Record<string, string>}>
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark">M</span>
+          <div>
+            <input
+              className="title-input"
+              value={state.document.title}
+              onChange={(event) => setState({ type: "set_title", title: event.target.value })}
+              aria-label="文档标题"
+            />
+            <span className="file-state">{state.dirty ? "未保存" : "已保存"} / {state.fileName}</span>
+          </div>
+        </div>
+        <nav className="actions" aria-label="文档操作">
+          <button onClick={() => { setFileHandle(null); setState({ type: "new_document" }); }} title="新建 Ctrl+N">新建</button>
+          <button onClick={() => void openWithPicker()} title="打开 Ctrl+O">打开</button>
+          <button onClick={() => void saveDocument(false)} title="保存 Ctrl+S">保存</button>
+          <button onClick={() => void saveDocument(true)} title="另存为 Ctrl+Shift+S">另存为</button>
+          <span className="divider" />
+          <button onClick={() => setState({ type: "undo" })} disabled={!state.past.length} title="撤销 Ctrl+Z">撤销</button>
+          <button onClick={() => setState({ type: "redo" })} disabled={!state.future.length} title="重做 Ctrl+Y">重做</button>
+          <button onClick={exportPng}>导出 PNG</button>
+          <select value={state.document.theme} onChange={(event) => setState({ type: "set_theme", theme: event.target.value as ThemeName })} aria-label="主题">
+            {Object.entries(themes).map(([key, theme]) => (
+              <option key={key} value={key}>{theme.label}</option>
+            ))}
+          </select>
+        </nav>
+      </header>
+
+      <section className="workspace">
+        <aside className="left-panel">
+          <div className="tool-group">
+            <button className="primary" onClick={() => setState({ type: "add_child", parentId: state.selectedNodeId })}>新增子节点</button>
+            <button onClick={() => setState({ type: "add_sibling", nodeId: state.selectedNodeId })}>
+              {selectedIsRoot ? "新增中心主题" : "新增同级"}
+            </button>
+            <button onClick={() => setState({ type: "add_root" })}>新增导图</button>
+            <button
+              onClick={() => setState({ type: "delete_nodes", nodeIds: state.selectedNodeIds })}
+              disabled={!canDeleteSelection}
+            >
+              {state.selectedNodeIds.length > 1 ? `删除选中 ${state.selectedNodeIds.length} 个` : "删除节点"}
+            </button>
+            <button onClick={() => setState({ type: "auto_layout" })}>自动布局</button>
+          </div>
+
+          <div className="tool-group">
+            <label className="field-label" htmlFor="search">搜索</label>
+            <input
+              ref={searchRef}
+              id="search"
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="文本、备注或标签"
+            />
+            <div className="results">
+              {searchResults.map((node) => (
+                <button key={node.id} onClick={() => focusNode(node)}>{node.text}</button>
+              ))}
+              {search && !searchResults.length ? <span className="empty">没有结果</span> : null}
+            </div>
+          </div>
+
+          <div className="tool-group compact">
+            <button onClick={() => setState({ type: "set_viewport", viewport: { ...state.viewport, scale: Math.min(2, state.viewport.scale + 0.1) } })}>放大</button>
+            <button onClick={() => setState({ type: "set_viewport", viewport: { ...state.viewport, scale: Math.max(0.35, state.viewport.scale - 0.1) } })}>缩小</button>
+            <button onClick={() => setState({ type: "set_viewport", viewport: { x: 220, y: 260, scale: 1 } })}>适配</button>
+          </div>
+
+          <div className="shortcut-list">
+            <strong>快捷键</strong>
+            <span>Tab 子节点</span>
+            <span>Enter 同级/中心主题</span>
+            <span>Delete 删除</span>
+            <span>/ 搜索</span>
+          </div>
+        </aside>
+
+        <section className="canvas-shell">
+          <svg
+            ref={svgRef}
+            className="canvas"
+            style={{ backgroundColor: activeTheme.background }}
+            onWheel={(event) => {
+              event.preventDefault();
+              const nextScale = Math.min(2, Math.max(0.35, state.viewport.scale - event.deltaY * 0.001));
+              setState({ type: "set_viewport", viewport: { ...state.viewport, scale: nextScale } });
+            }}
+            onPointerDown={(event) => {
+              const target = event.target as Element;
+              if (!target.closest(".mind-node")) {
+                if (event.altKey || event.button === 1) {
+                  panRef.current = {
+                    startPointer: { x: event.clientX, y: event.clientY },
+                    startViewport: state.viewport,
+                  };
+                  return;
+                }
+                const start = clientToWorld(event.clientX, event.clientY);
+                const box = { start, current: start };
+                selectionRef.current = box;
+                setSelectionBox(box);
+              }
+            }}
+          >
+            <defs>
+              <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+                <path d="M 32 0 L 0 0 0 32" fill="none" stroke={activeTheme.grid} strokeWidth="1" />
+              </pattern>
+            </defs>
+            <rect width="100%" height="100%" fill="url(#grid)" />
+            <g className="viewport-layer" transform={`translate(${state.viewport.x} ${state.viewport.y}) scale(${state.viewport.scale})`}>
+              {selectionBox ? (
+                <rect
+                  className="selection-box"
+                  x={normalizeBox(selectionBox).minX}
+                  y={normalizeBox(selectionBox).minY}
+                  width={normalizeBox(selectionBox).maxX - normalizeBox(selectionBox).minX}
+                  height={normalizeBox(selectionBox).maxY - normalizeBox(selectionBox).minY}
+                />
+              ) : null}
+              {links.map((link) => (
+                <path
+                  key={`${link.from.id}-${link.to.id}`}
+                  className="link"
+                  d={`M ${link.from.x + NODE_WIDTH / 2} ${link.from.y} C ${link.from.x + 160} ${link.from.y}, ${link.to.x - 160} ${link.to.y}, ${link.to.x - NODE_WIDTH / 2} ${link.to.y}`}
+                />
+              ))}
+
+              {visibleNodes.map((node) => {
+                const selected = selectedNodeSet.has(node.id);
+                return (
+                  <g
+                    key={node.id}
+                    className={`mind-node ${selected ? "selected" : ""}`}
+                    transform={`translate(${node.x - NODE_WIDTH / 2} ${node.y - NODE_HEIGHT / 2})`}
+                    onPointerDown={(event) => {
+                      event.stopPropagation();
+                      const ids = selectedNodeSet.has(node.id) ? state.selectedNodeIds : [node.id];
+                      if (!selectedNodeSet.has(node.id)) {
+                        setState({ type: "select_node", nodeId: node.id });
+                      }
+                      const startNodes = Object.fromEntries(
+                        visibleNodes
+                          .filter((visibleNode) => ids.includes(visibleNode.id))
+                          .map((visibleNode) => [visibleNode.id, { x: visibleNode.x, y: visibleNode.y }]),
+                      );
+                      dragRef.current = {
+                        ids,
+                        startPointer: { x: event.clientX, y: event.clientY },
+                        startNodes,
+                        before: cloneDocument(state.document),
+                      };
+                    }}
+                  >
+                    <rect width={NODE_WIDTH} height={NODE_HEIGHT} rx="8" fill="#ffffff" stroke={selected ? activeTheme.accent : "#cbd5e1"} strokeWidth={selected ? 3 : 1.5} />
+                    <rect width="8" height={NODE_HEIGHT} rx="4" fill={node.color} />
+                    <text x="20" y="29" className="node-title">{truncateText(node.text || "未命名节点", 13)}</text>
+                    <text x="20" y="53" className="node-meta">{truncateText(node.tags.slice(0, 2).join(" / ") || (node.children.length ? `${node.children.length} 个子节点` : "可继续扩展"), 16)}</text>
+                    {node.children.length ? (
+                      <g
+                        className="collapse-control"
+                        transform={`translate(${NODE_WIDTH - 24} 10)`}
+                        onPointerDown={(event) => {
+                          event.stopPropagation();
+                          setState({ type: "toggle_collapse", nodeId: node.id });
+                        }}
+                      >
+                        <circle r="11" cx="11" cy="11" fill="#f8fafc" stroke="#cbd5e1" />
+                        <text x="11" y="15" textAnchor="middle">{node.collapsed ? "+" : "-"}</text>
+                      </g>
+                    ) : null}
+                  </g>
+                );
+              })}
+            </g>
+          </svg>
+          <div className="statusbar">
+            <span>{status}</span>
+            <span>{state.document.roots.length} 张导图 / {visibleNodes.length} 个可见节点 / 已选 {state.selectedNodeIds.length} 个 / 缩放 {Math.round(state.viewport.scale * 100)}%</span>
+          </div>
+        </section>
+
+        <aside className="right-panel">
+          {selectedNode ? (
+            <>
+              <h2>{selectedIsRoot ? "中心主题属性" : "节点属性"}</h2>
+              <label className="field-label" htmlFor="node-text">文本</label>
+              <input id="node-text" value={selectedNode.text} onChange={(event) => setState({ type: "update_node", nodeId: selectedNode.id, patch: { text: event.target.value } })} />
+
+              <label className="field-label">颜色</label>
+              <div className="swatches">
+                {colorChoices.map((color) => (
+                  <button
+                    key={color}
+                    className={selectedNode.color === color ? "active" : ""}
+                    style={{ backgroundColor: color }}
+                    onClick={() => setState({ type: "update_node", nodeId: selectedNode.id, patch: { color } })}
+                    aria-label={`设置颜色 ${color}`}
+                  />
+                ))}
+              </div>
+
+              <label className="field-label" htmlFor="node-tags">标签</label>
+              <input
+                id="node-tags"
+                value={selectedNode.tags.join(", ")}
+                onChange={(event) => setState({
+                  type: "update_node",
+                  nodeId: selectedNode.id,
+                  patch: { tags: event.target.value.split(",").map((tag) => tag.trim()).filter(Boolean) },
+                })}
+                placeholder="规划, 灵感"
+              />
+
+              <label className="field-label" htmlFor="node-notes">备注</label>
+              <textarea id="node-notes" value={selectedNode.notes} onChange={(event) => setState({ type: "update_node", nodeId: selectedNode.id, patch: { notes: event.target.value } })} />
+
+              <div className="node-actions">
+                <button onClick={() => setState({ type: "toggle_collapse", nodeId: selectedNode.id })} disabled={!selectedNode.children.length}>
+                  {selectedNode.collapsed ? "展开分支" : "折叠分支"}
+                </button>
+              </div>
+            </>
+          ) : (
+            <p className="empty">请选择一个节点</p>
+          )}
+        </aside>
+      </section>
+
+      <input
+        ref={openInputRef}
+        className="hidden-input"
+        type="file"
+        accept=".json,.mindmap.json,application/json"
+        onChange={(event) => void openFallback(event.target.files?.[0])}
+      />
+    </main>
+  );
+}
+
+export default App;
