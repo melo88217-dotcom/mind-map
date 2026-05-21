@@ -1,7 +1,7 @@
 @echo off
 setlocal
 
-set "TARGET=%~dp0start-mind-map.bat"
+set "TARGET=%~dp0open-mind-map.bat"
 set "SHORTCUT=%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\Mind Map Workbench.lnk"
 
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$shell = New-Object -ComObject WScript.Shell; $shortcut = $shell.CreateShortcut('%SHORTCUT%'); $shortcut.TargetPath = '%TARGET%'; $shortcut.WorkingDirectory = '%~dp0'; $shortcut.WindowStyle = 1; $shortcut.Save()"

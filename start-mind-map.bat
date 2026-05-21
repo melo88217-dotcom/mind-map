@@ -15,7 +15,16 @@ if not exist node_modules (
   )
 )
 
-start "" "http://127.0.0.1:5173/"
-call "C:\Program Files\nodejs\npm.cmd" run dev
+echo Building the local web app...
+call "C:\Program Files\nodejs\npm.cmd" run build
+if errorlevel 1 (
+  echo.
+  echo Failed to build the app. Press any key to close.
+  pause >nul
+  exit /b 1
+)
+
+echo Starting Mind Map Workbench...
+call "C:\Program Files\nodejs\node.exe" "%~dp0local-server.cjs"
 
 endlocal

@@ -7,6 +7,8 @@ type MindNode = {
   text: string;
   x: number;
   y: number;
+  width?: number;
+  height?: number;
   color: string;
   tags: string[];
   notes: string;
@@ -44,6 +46,11 @@ type NodePosition = {
   y: number;
 };
 
+type NodeDimensions = {
+  width: number;
+  height: number;
+};
+
 type SelectionBox = {
   start: NodePosition;
   current: NodePosition;
@@ -62,6 +69,7 @@ type AppState = {
 
 type FileHandle = {
   createWritable: () => Promise<{ write: (data: string) => Promise<void>; close: () => Promise<void> }>;
+  getFile?: () => Promise<File>;
   name?: string;
 };
 
@@ -76,20 +84,23 @@ type Action =
   | { type: "add_root" }
   | { type: "add_child"; parentId: string }
   | { type: "add_sibling"; nodeId: string }
-  | { type: "delete_node"; nodeId: string }
   | { type: "delete_nodes"; nodeIds: string[] }
   | { type: "update_node"; nodeId: string; patch: Partial<Omit<MindNode, "id" | "children">> }
-  | { type: "move_node"; nodeId: string; x: number; y: number; trackHistory?: boolean }
   | { type: "move_nodes"; positions: Record<string, NodePosition>; trackHistory?: boolean }
-  | { type: "commit_drag"; before: MindDocument }
+  | { type: "resize_node"; nodeId: string; width: number; height: number; trackHistory?: boolean }
+  | { type: "commit_geometry"; before: MindDocument }
   | { type: "toggle_collapse"; nodeId: string }
   | { type: "auto_layout" }
   | { type: "undo" }
   | { type: "redo" }
   | { type: "set_viewport"; viewport: Viewport };
 
-const NODE_WIDTH = 168;
-const NODE_HEIGHT = 72;
+const NODE_WIDTH = 180;
+const NODE_HEIGHT = 84;
+const MIN_NODE_WIDTH = 140;
+const MAX_NODE_WIDTH = 620;
+const MIN_NODE_HEIGHT = 72;
+const MAX_NODE_HEIGHT = 380;
 const ROOT_GAP = 220;
 const colorChoices = ["#2563eb", "#0891b2", "#16a34a", "#ca8a04", "#dc2626", "#9333ea", "#475569"];
 
@@ -104,12 +115,51 @@ function createId() {
   return crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
 }
 
+function clamp(value: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function getNodeWidth(node: MindNode) {
+  return clamp(node.width || NODE_WIDTH, MIN_NODE_WIDTH, MAX_NODE_WIDTH);
+}
+
+function getNodeHeight(node: MindNode) {
+  return clamp(node.height || NODE_HEIGHT, MIN_NODE_HEIGHT, MAX_NODE_HEIGHT);
+}
+
+function getNodeBounds(node: MindNode) {
+  const width = getNodeWidth(node);
+  const height = getNodeHeight(node);
+  return {
+    left: node.x - width / 2,
+    right: node.x + width / 2,
+    top: node.y - height / 2,
+    bottom: node.y + height / 2,
+    width,
+    height,
+  };
+}
+
+function normalizeNode(node: MindNode): MindNode {
+  return {
+    ...node,
+    width: getNodeWidth(node),
+    height: getNodeHeight(node),
+    tags: Array.isArray(node.tags) ? node.tags : [],
+    notes: node.notes || "",
+    collapsed: Boolean(node.collapsed),
+    children: Array.isArray(node.children) ? node.children.map(normalizeNode) : [],
+  };
+}
+
 function createNode(text: string, x: number, y: number, color = "#2563eb"): MindNode {
   return {
     id: createId(),
     text,
     x,
     y,
+    width: NODE_WIDTH,
+    height: NODE_HEIGHT,
     color,
     tags: [],
     notes: "",
@@ -120,7 +170,8 @@ function createNode(text: string, x: number, y: number, color = "#2563eb"): Mind
 
 function createStarterRoot(): MindNode {
   const root = createNode("中心主题", 0, 0);
-  root.children = [createNode("分支想法", 280, -120, "#0891b2"), createNode("待办计划", 280, 120, "#16a34a")];
+  root.width = 220;
+  root.children = [createNode("分支想法", 300, -120, "#0891b2"), createNode("待办计划", 300, 120, "#16a34a")];
   return root;
 }
 
@@ -179,13 +230,6 @@ function updateNodesByPosition(node: MindNode, positions: Record<string, NodePos
   return position ? { ...node, ...position, children } : { ...node, children };
 }
 
-function removeNodeFromTree(node: MindNode, nodeId: string): MindNode {
-  return {
-    ...node,
-    children: node.children.filter((child) => child.id !== nodeId).map((child) => removeNodeFromTree(child, nodeId)),
-  };
-}
-
 function removeNodesFromTree(node: MindNode, nodeIds: Set<string>): MindNode {
   return {
     ...node,
@@ -205,22 +249,24 @@ function addSiblingInTree(node: MindNode, nodeId: string, sibling: MindNode): Mi
 
 function nextRootPosition(roots: MindNode[]) {
   const allNodes = flattenVisible(roots);
-  const maxY = allNodes.length ? Math.max(...allNodes.map((node) => node.y)) : 0;
+  const maxY = allNodes.length ? Math.max(...allNodes.map((node) => getNodeBounds(node).bottom)) : 0;
   return { x: 0, y: maxY + ROOT_GAP };
 }
 
 function layoutTree(node: MindNode, depth = 0, cursor = { y: 0 }): MindNode {
-  const x = depth * 280;
+  const width = getNodeWidth(node);
+  const height = getNodeHeight(node);
+  const x = depth * 300;
   if (node.collapsed || node.children.length === 0) {
-    const laid = { ...node, x, y: cursor.y };
-    cursor.y += 120;
+    const laid = { ...node, width, height, x, y: cursor.y };
+    cursor.y += Math.max(120, height + 46);
     return laid;
   }
 
   const start = cursor.y;
   const children = node.children.map((child) => layoutTree(child, depth + 1, cursor));
-  const end = cursor.y - 120;
-  return { ...node, x, y: (start + end) / 2, children };
+  const end = cursor.y - Math.max(120, getNodeHeight(children.at(-1) || node) + 46);
+  return { ...node, width, height, x, y: (start + end) / 2, children };
 }
 
 function layoutRoots(roots: MindNode[]) {
@@ -262,7 +308,7 @@ function normalizeDocument(value: unknown): MindDocument {
   const parsed = value as LegacyMindDocument;
   const roots = parsed.roots?.length ? parsed.roots : parsed.root ? [parsed.root] : [];
   if (!parsed || parsed.version !== 1 || roots.length === 0) {
-    throw new Error("不是有效的思维导图文档");
+    throw new Error("不是有效的思维导图文档。");
   }
   return {
     version: 1,
@@ -270,12 +316,39 @@ function normalizeDocument(value: unknown): MindDocument {
     createdAt: parsed.createdAt || new Date().toISOString(),
     updatedAt: parsed.updatedAt || new Date().toISOString(),
     theme: parsed.theme && themes[parsed.theme] ? parsed.theme : "calm",
-    roots,
+    roots: roots.map(normalizeNode),
   };
 }
 
-function truncateText(text: string, maxLength: number) {
-  return text.length > maxLength ? `${text.slice(0, maxLength - 1)}...` : text;
+function wrapText(text: string, maxCharsPerLine: number, maxLines: number) {
+  const source = (text || "未命名节点").trim() || "未命名节点";
+  const lines: string[] = [];
+  let current = "";
+
+  for (const char of source) {
+    if (char === "\n") {
+      lines.push(current);
+      current = "";
+    } else if (current.length >= maxCharsPerLine) {
+      lines.push(current);
+      current = char;
+    } else {
+      current += char;
+    }
+
+    if (lines.length >= maxLines) break;
+  }
+
+  if (lines.length < maxLines && current) {
+    lines.push(current);
+  }
+
+  const visibleLength = lines.join("").replace(/\.\.\.$/, "").length;
+  if (source.replace(/\n/g, "").length > visibleLength && lines.length) {
+    lines[lines.length - 1] = `${lines[lines.length - 1].slice(0, Math.max(1, maxCharsPerLine - 1))}...`;
+  }
+
+  return lines.slice(0, maxLines);
 }
 
 function normalizeBox(box: SelectionBox) {
@@ -288,10 +361,7 @@ function normalizeBox(box: SelectionBox) {
 }
 
 function nodeIntersectsBox(node: MindNode, box: ReturnType<typeof normalizeBox>) {
-  const left = node.x - NODE_WIDTH / 2;
-  const right = node.x + NODE_WIDTH / 2;
-  const top = node.y - NODE_HEIGHT / 2;
-  const bottom = node.y + NODE_HEIGHT / 2;
+  const { left, right, top, bottom } = getNodeBounds(node);
   return right >= box.minX && left <= box.maxX && bottom >= box.minY && top <= box.maxY;
 }
 
@@ -355,7 +425,7 @@ function reducer(state: AppState, action: Action): AppState {
     case "add_child": {
       const parent = findNode(state.document.roots, action.parentId);
       if (!parent) return state;
-      const child = createNode("新节点", parent.x + 280, parent.y + Math.max(parent.children.length, 0) * 100 - 40, parent.color);
+      const child = createNode("新节点", parent.x + getNodeWidth(parent) / 2 + 210, parent.y + parent.children.length * 110 - 40, parent.color);
       const roots = updateRoots(state.document.roots, action.parentId, (node) => ({
         ...node,
         collapsed: false,
@@ -369,25 +439,14 @@ function reducer(state: AppState, action: Action): AppState {
       }
       const current = findNode(state.document.roots, action.nodeId);
       if (!current) return state;
-      const sibling = createNode("同级节点", current.x, current.y + 110, current.color);
+      const sibling = createNode("同级节点", current.x, current.y + getNodeHeight(current) + 42, current.color);
       const roots = state.document.roots.map((root) => addSiblingInTree(root, action.nodeId, sibling));
       return pushHistory(state, { ...state.document, roots }, sibling.id);
-    }
-    case "delete_node": {
-      if (isRootNode(state.document.roots, action.nodeId)) {
-        if (state.document.roots.length <= 1) return state;
-        const roots = state.document.roots.filter((root) => root.id !== action.nodeId);
-        return pushHistory(state, { ...state.document, roots }, roots[0].id);
-      }
-      const roots = state.document.roots.map((root) => removeNodeFromTree(root, action.nodeId));
-      return pushHistory(state, { ...state.document, roots }, state.document.roots[0].id);
     }
     case "delete_nodes": {
       const nodeIds = new Set(action.nodeIds);
       const rootDeleteCount = state.document.roots.filter((root) => nodeIds.has(root.id)).length;
-      if (rootDeleteCount >= state.document.roots.length) {
-        return state;
-      }
+      if (rootDeleteCount >= state.document.roots.length) return state;
       const roots = state.document.roots
         .filter((root) => !nodeIds.has(root.id))
         .map((root) => removeNodesFromTree(root, nodeIds));
@@ -397,26 +456,25 @@ function reducer(state: AppState, action: Action): AppState {
       const roots = updateRoots(state.document.roots, action.nodeId, (node) => ({ ...node, ...action.patch }));
       return pushHistory(state, { ...state.document, roots });
     }
-    case "move_node": {
-      const roots = updateRoots(state.document.roots, action.nodeId, (node) => ({ ...node, x: action.x, y: action.y }));
-      const nextDocument = touch({ ...state.document, roots });
-      if (action.trackHistory === false) {
-        return { ...state, document: nextDocument, dirty: true };
-      }
-      return pushHistory(state, nextDocument);
-    }
     case "move_nodes": {
       const roots = state.document.roots.map((root) => updateNodesByPosition(root, action.positions));
       const nextDocument = touch({ ...state.document, roots });
       if (action.trackHistory === false) {
         return { ...state, document: nextDocument, dirty: true };
       }
-      return {
-        ...pushHistory(state, nextDocument, state.selectedNodeId),
-        selectedNodeIds: state.selectedNodeIds,
-      };
+      return { ...pushHistory(state, nextDocument, state.selectedNodeId), selectedNodeIds: state.selectedNodeIds };
     }
-    case "commit_drag": {
+    case "resize_node": {
+      const width = clamp(action.width, MIN_NODE_WIDTH, MAX_NODE_WIDTH);
+      const height = clamp(action.height, MIN_NODE_HEIGHT, MAX_NODE_HEIGHT);
+      const roots = updateRoots(state.document.roots, action.nodeId, (node) => ({ ...node, width, height }));
+      const nextDocument = touch({ ...state.document, roots });
+      if (action.trackHistory === false) {
+        return { ...state, document: nextDocument, dirty: true };
+      }
+      return pushHistory(state, nextDocument);
+    }
+    case "commit_geometry": {
       if (JSON.stringify(action.before.roots) === JSON.stringify(state.document.roots)) return state;
       return { ...state, past: [...state.past.slice(-80), action.before], future: [], dirty: true };
     }
@@ -429,28 +487,30 @@ function reducer(state: AppState, action: Action): AppState {
       return pushHistory(state, { ...state.document, roots });
     }
     case "undo": {
-      const previous = state.past.at(-1);
+      const previous = state.past[state.past.length - 1];
       if (!previous) return state;
+      const selectedNodeId = findNode(previous.roots, state.selectedNodeId) ? state.selectedNodeId : previous.roots[0].id;
       return {
         ...state,
         document: previous,
         past: state.past.slice(0, -1),
         future: [cloneDocument(state.document), ...state.future],
-        selectedNodeId: findNode(previous.roots, state.selectedNodeId) ? state.selectedNodeId : previous.roots[0].id,
-        selectedNodeIds: [findNode(previous.roots, state.selectedNodeId) ? state.selectedNodeId : previous.roots[0].id],
+        selectedNodeId,
+        selectedNodeIds: [selectedNodeId],
         dirty: true,
       };
     }
     case "redo": {
       const next = state.future[0];
       if (!next) return state;
+      const selectedNodeId = findNode(next.roots, state.selectedNodeId) ? state.selectedNodeId : next.roots[0].id;
       return {
         ...state,
         document: next,
         past: [...state.past, cloneDocument(state.document)],
         future: state.future.slice(1),
-        selectedNodeId: findNode(next.roots, state.selectedNodeId) ? state.selectedNodeId : next.roots[0].id,
-        selectedNodeIds: [findNode(next.roots, state.selectedNodeId) ? state.selectedNodeId : next.roots[0].id],
+        selectedNodeId,
+        selectedNodeIds: [selectedNodeId],
         dirty: true,
       };
     }
@@ -480,13 +540,9 @@ function App() {
   const [fileHandle, setFileHandle] = useState<FileHandle | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const openInputRef = useRef<HTMLInputElement | null>(null);
-  const dragRef = useRef<{
-    ids: string[];
-    startPointer: { x: number; y: number };
-    startNodes: Record<string, NodePosition>;
-    before: MindDocument;
-  } | null>(null);
-  const panRef = useRef<{ startPointer: { x: number; y: number }; startViewport: Viewport } | null>(null);
+  const dragRef = useRef<{ ids: string[]; startPointer: NodePosition; startNodes: Record<string, NodePosition>; before: MindDocument } | null>(null);
+  const resizeRef = useRef<{ nodeId: string; startPointer: NodePosition; startSize: NodeDimensions; before: MindDocument } | null>(null);
+  const panRef = useRef<{ startPointer: NodePosition; startViewport: Viewport } | null>(null);
   const selectionRef = useRef<SelectionBox | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
 
@@ -544,8 +600,7 @@ function App() {
 
   async function saveDocument(forcePicker = false) {
     try {
-      const picker = (window as unknown as { showSaveFilePicker?: (options: object) => Promise<FileHandle> })
-        .showSaveFilePicker;
+      const picker = (window as unknown as { showSaveFilePicker?: (options: object) => Promise<FileHandle> }).showSaveFilePicker;
       if ((forcePicker || !fileHandle) && picker) {
         const handle = await picker({
           suggestedName: `${state.document.title || "mind-map"}.mindmap.json`,
@@ -557,16 +612,13 @@ function App() {
       }
       await writeDocument(fileHandle);
     } catch (error) {
-      if ((error as Error).name !== "AbortError") {
-        setStatus((error as Error).message);
-      }
+      if ((error as Error).name !== "AbortError") setStatus((error as Error).message);
     }
   }
 
   async function openWithPicker() {
     try {
-      const picker = (window as unknown as { showOpenFilePicker?: (options: object) => Promise<FileHandle[]> })
-        .showOpenFilePicker;
+      const picker = (window as unknown as { showOpenFilePicker?: (options: object) => Promise<FileHandle[]> }).showOpenFilePicker;
       if (!picker) {
         openInputRef.current?.click();
         return;
@@ -575,27 +627,28 @@ function App() {
         multiple: false,
         types: [{ description: "Mind Map JSON", accept: { "application/json": [".json"] } }],
       });
-      const file = await (handle as unknown as { getFile: () => Promise<File> }).getFile();
-      const document = normalizeDocument(JSON.parse(await file.text()));
+      const file = await handle.getFile?.();
+      if (!file) throw new Error("无法读取文件。");
+      const documentValue = normalizeDocument(JSON.parse(await file.text()));
       setFileHandle(handle);
-      setState({ type: "load_document", document, fileName: file.name });
+      setState({ type: "load_document", document: documentValue, fileName: file.name });
       setStatus(`已打开 ${file.name}`);
     } catch (error) {
-      if ((error as Error).name !== "AbortError") {
-        setStatus((error as Error).message);
-      }
+      if ((error as Error).name !== "AbortError") setStatus((error as Error).message);
     }
   }
 
   async function openFallback(file: File | undefined) {
     if (!file) return;
     try {
-      const document = normalizeDocument(JSON.parse(await file.text()));
+      const documentValue = normalizeDocument(JSON.parse(await file.text()));
       setFileHandle(null);
-      setState({ type: "load_document", document, fileName: file.name });
+      setState({ type: "load_document", document: documentValue, fileName: file.name });
       setStatus(`已打开 ${file.name}`);
     } catch (error) {
       setStatus((error as Error).message);
+    } finally {
+      if (openInputRef.current) openInputRef.current.value = "";
     }
   }
 
@@ -603,12 +656,15 @@ function App() {
     const svg = svgRef.current;
     if (!svg || !visibleNodes.length) return;
     const bounds = visibleNodes.reduce(
-      (box, node) => ({
-        minX: Math.min(box.minX, node.x - NODE_WIDTH / 2),
-        minY: Math.min(box.minY, node.y - NODE_HEIGHT / 2),
-        maxX: Math.max(box.maxX, node.x + NODE_WIDTH / 2),
-        maxY: Math.max(box.maxY, node.y + NODE_HEIGHT / 2),
-      }),
+      (box, node) => {
+        const nodeBounds = getNodeBounds(node);
+        return {
+          minX: Math.min(box.minX, nodeBounds.left),
+          minY: Math.min(box.minY, nodeBounds.top),
+          maxX: Math.max(box.maxX, nodeBounds.right),
+          maxY: Math.max(box.maxY, nodeBounds.bottom),
+        };
+      },
       { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity },
     );
     const padding = 90;
@@ -694,7 +750,17 @@ function App() {
 
   useEffect(() => {
     function onPointerMove(event: PointerEvent) {
-      if (dragRef.current) {
+      if (resizeRef.current) {
+        const current = clientToWorld(event.clientX, event.clientY);
+        const start = clientToWorld(resizeRef.current.startPointer.x, resizeRef.current.startPointer.y);
+        setState({
+          type: "resize_node",
+          nodeId: resizeRef.current.nodeId,
+          width: resizeRef.current.startSize.width + (current.x - start.x) * 2,
+          height: resizeRef.current.startSize.height + (current.y - start.y) * 2,
+          trackHistory: false,
+        });
+      } else if (dragRef.current) {
         const current = clientToWorld(event.clientX, event.clientY);
         const start = clientToWorld(dragRef.current.startPointer.x, dragRef.current.startPointer.y);
         const deltaX = current.x - start.x;
@@ -705,11 +771,7 @@ function App() {
             return [id, { x: (startNode?.x || 0) + deltaX, y: (startNode?.y || 0) + deltaY }];
           }),
         );
-        setState({
-          type: "move_nodes",
-          positions,
-          trackHistory: false,
-        });
+        setState({ type: "move_nodes", positions, trackHistory: false });
       } else if (selectionRef.current) {
         const nextBox = { ...selectionRef.current, current: clientToWorld(event.clientX, event.clientY) };
         selectionRef.current = nextBox;
@@ -727,14 +789,16 @@ function App() {
     }
 
     function onPointerUp() {
+      if (resizeRef.current) {
+        setState({ type: "commit_geometry", before: resizeRef.current.before });
+        resizeRef.current = null;
+      }
       if (dragRef.current) {
-        setState({ type: "commit_drag", before: dragRef.current.before });
+        setState({ type: "commit_geometry", before: dragRef.current.before });
         dragRef.current = null;
       }
       if (selectionRef.current) {
-        const selectedIds = visibleNodes
-          .filter((node) => nodeIntersectsBox(node, normalizeBox(selectionRef.current!)))
-          .map((node) => node.id);
+        const selectedIds = visibleNodes.filter((node) => nodeIntersectsBox(node, normalizeBox(selectionRef.current!))).map((node) => node.id);
         if (selectedIds.length) {
           setState({ type: "select_nodes", nodeIds: selectedIds });
           setStatus(`已选中 ${selectedIds.length} 个节点`);
@@ -759,12 +823,7 @@ function App() {
         <div className="brand">
           <span className="brand-mark">M</span>
           <div>
-            <input
-              className="title-input"
-              value={state.document.title}
-              onChange={(event) => setState({ type: "set_title", title: event.target.value })}
-              aria-label="文档标题"
-            />
+            <input className="title-input" value={state.document.title} onChange={(event) => setState({ type: "set_title", title: event.target.value })} aria-label="文档标题" />
             <span className="file-state">{state.dirty ? "未保存" : "已保存"} / {state.fileName}</span>
           </div>
         </div>
@@ -789,14 +848,9 @@ function App() {
         <aside className="left-panel">
           <div className="tool-group">
             <button className="primary" onClick={() => setState({ type: "add_child", parentId: state.selectedNodeId })}>新增子节点</button>
-            <button onClick={() => setState({ type: "add_sibling", nodeId: state.selectedNodeId })}>
-              {selectedIsRoot ? "新增中心主题" : "新增同级"}
-            </button>
+            <button onClick={() => setState({ type: "add_sibling", nodeId: state.selectedNodeId })}>{selectedIsRoot ? "新增中心主题" : "新增同级"}</button>
             <button onClick={() => setState({ type: "add_root" })}>新增导图</button>
-            <button
-              onClick={() => setState({ type: "delete_nodes", nodeIds: state.selectedNodeIds })}
-              disabled={!canDeleteSelection}
-            >
+            <button onClick={() => setState({ type: "delete_nodes", nodeIds: state.selectedNodeIds })} disabled={!canDeleteSelection}>
               {state.selectedNodeIds.length > 1 ? `删除选中 ${state.selectedNodeIds.length} 个` : "删除节点"}
             </button>
             <button onClick={() => setState({ type: "auto_layout" })}>自动布局</button>
@@ -804,13 +858,7 @@ function App() {
 
           <div className="tool-group">
             <label className="field-label" htmlFor="search">搜索</label>
-            <input
-              ref={searchRef}
-              id="search"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
-              placeholder="文本、备注或标签"
-            />
+            <input ref={searchRef} id="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="文本、备注或标签" />
             <div className="results">
               {searchResults.map((node) => (
                 <button key={node.id} onClick={() => focusNode(node)}>{node.text}</button>
@@ -848,10 +896,7 @@ function App() {
               const target = event.target as Element;
               if (!target.closest(".mind-node")) {
                 if (event.altKey || event.button === 1) {
-                  panRef.current = {
-                    startPointer: { x: event.clientX, y: event.clientY },
-                    startViewport: state.viewport,
-                  };
+                  panRef.current = { startPointer: { x: event.clientX, y: event.clientY }, startViewport: state.viewport };
                   return;
                 }
                 const start = clientToWorld(event.clientX, event.clientY);
@@ -877,48 +922,54 @@ function App() {
                   height={normalizeBox(selectionBox).maxY - normalizeBox(selectionBox).minY}
                 />
               ) : null}
-              {links.map((link) => (
-                <path
-                  key={`${link.from.id}-${link.to.id}`}
-                  className="link"
-                  d={`M ${link.from.x + NODE_WIDTH / 2} ${link.from.y} C ${link.from.x + 160} ${link.from.y}, ${link.to.x - 160} ${link.to.y}, ${link.to.x - NODE_WIDTH / 2} ${link.to.y}`}
-                />
-              ))}
+
+              {links.map((link) => {
+                const from = getNodeBounds(link.from);
+                const to = getNodeBounds(link.to);
+                const gap = Math.max(110, (to.left - from.right) / 2);
+                return (
+                  <path
+                    key={`${link.from.id}-${link.to.id}`}
+                    className="link"
+                    d={`M ${from.right} ${link.from.y} C ${from.right + gap} ${link.from.y}, ${to.left - gap} ${link.to.y}, ${to.left} ${link.to.y}`}
+                  />
+                );
+              })}
 
               {visibleNodes.map((node) => {
                 const selected = selectedNodeSet.has(node.id);
+                const width = getNodeWidth(node);
+                const height = getNodeHeight(node);
+                const titleLines = wrapText(node.text, Math.max(6, Math.floor((width - 36) / 13)), Math.max(1, Math.floor((height - 36) / 20)));
+                const meta = node.tags.slice(0, 2).join(" / ") || (node.children.length ? `${node.children.length} 个子节点` : "可继续扩展");
+                const metaLine = wrapText(meta, Math.max(6, Math.floor((width - 36) / 11)), 1)[0];
                 return (
                   <g
                     key={node.id}
                     className={`mind-node ${selected ? "selected" : ""}`}
-                    transform={`translate(${node.x - NODE_WIDTH / 2} ${node.y - NODE_HEIGHT / 2})`}
+                    transform={`translate(${node.x - width / 2} ${node.y - height / 2})`}
                     onPointerDown={(event) => {
                       event.stopPropagation();
                       const ids = selectedNodeSet.has(node.id) ? state.selectedNodeIds : [node.id];
-                      if (!selectedNodeSet.has(node.id)) {
-                        setState({ type: "select_node", nodeId: node.id });
-                      }
+                      if (!selectedNodeSet.has(node.id)) setState({ type: "select_node", nodeId: node.id });
                       const startNodes = Object.fromEntries(
-                        visibleNodes
-                          .filter((visibleNode) => ids.includes(visibleNode.id))
-                          .map((visibleNode) => [visibleNode.id, { x: visibleNode.x, y: visibleNode.y }]),
+                        visibleNodes.filter((visibleNode) => ids.includes(visibleNode.id)).map((visibleNode) => [visibleNode.id, { x: visibleNode.x, y: visibleNode.y }]),
                       );
-                      dragRef.current = {
-                        ids,
-                        startPointer: { x: event.clientX, y: event.clientY },
-                        startNodes,
-                        before: cloneDocument(state.document),
-                      };
+                      dragRef.current = { ids, startPointer: { x: event.clientX, y: event.clientY }, startNodes, before: cloneDocument(state.document) };
                     }}
                   >
-                    <rect width={NODE_WIDTH} height={NODE_HEIGHT} rx="8" fill="#ffffff" stroke={selected ? activeTheme.accent : "#cbd5e1"} strokeWidth={selected ? 3 : 1.5} />
-                    <rect width="8" height={NODE_HEIGHT} rx="4" fill={node.color} />
-                    <text x="20" y="29" className="node-title">{truncateText(node.text || "未命名节点", 13)}</text>
-                    <text x="20" y="53" className="node-meta">{truncateText(node.tags.slice(0, 2).join(" / ") || (node.children.length ? `${node.children.length} 个子节点` : "可继续扩展"), 16)}</text>
+                    <rect width={width} height={height} rx="8" fill="#ffffff" stroke={selected ? activeTheme.accent : "#cbd5e1"} strokeWidth={selected ? 3 : 1.5} />
+                    <rect width="8" height={height} rx="4" fill={node.color} />
+                    <text x="20" y="28" className="node-title">
+                      {titleLines.map((line, index) => (
+                        <tspan key={`${line}-${index}`} x="20" dy={index === 0 ? 0 : 20}>{line}</tspan>
+                      ))}
+                    </text>
+                    <text x="20" y={height - 18} className="node-meta">{metaLine}</text>
                     {node.children.length ? (
                       <g
                         className="collapse-control"
-                        transform={`translate(${NODE_WIDTH - 24} 10)`}
+                        transform={`translate(${width - 28} 10)`}
                         onPointerDown={(event) => {
                           event.stopPropagation();
                           setState({ type: "toggle_collapse", nodeId: node.id });
@@ -926,6 +977,24 @@ function App() {
                       >
                         <circle r="11" cx="11" cy="11" fill="#f8fafc" stroke="#cbd5e1" />
                         <text x="11" y="15" textAnchor="middle">{node.collapsed ? "+" : "-"}</text>
+                      </g>
+                    ) : null}
+                    {selected ? (
+                      <g
+                        className="resize-handle"
+                        transform={`translate(${width - 18} ${height - 18})`}
+                        onPointerDown={(event) => {
+                          event.stopPropagation();
+                          resizeRef.current = {
+                            nodeId: node.id,
+                            startPointer: { x: event.clientX, y: event.clientY },
+                            startSize: { width, height },
+                            before: cloneDocument(state.document),
+                          };
+                        }}
+                      >
+                        <rect width="18" height="18" rx="4" />
+                        <path d="M5 13 L13 5 M9 13 L13 9" />
                       </g>
                     ) : null}
                   </g>
@@ -944,18 +1013,32 @@ function App() {
             <>
               <h2>{selectedIsRoot ? "中心主题属性" : "节点属性"}</h2>
               <label className="field-label" htmlFor="node-text">文本</label>
-              <input id="node-text" value={selectedNode.text} onChange={(event) => setState({ type: "update_node", nodeId: selectedNode.id, patch: { text: event.target.value } })} />
+              <textarea id="node-text" className="node-text-editor" value={selectedNode.text} onChange={(event) => setState({ type: "update_node", nodeId: selectedNode.id, patch: { text: event.target.value } })} />
+
+              <label className="field-label">尺寸</label>
+              <div className="size-grid">
+                <input
+                  aria-label="节点宽度"
+                  type="number"
+                  min={MIN_NODE_WIDTH}
+                  max={MAX_NODE_WIDTH}
+                  value={getNodeWidth(selectedNode)}
+                  onChange={(event) => setState({ type: "resize_node", nodeId: selectedNode.id, width: Number(event.target.value), height: getNodeHeight(selectedNode) })}
+                />
+                <input
+                  aria-label="节点高度"
+                  type="number"
+                  min={MIN_NODE_HEIGHT}
+                  max={MAX_NODE_HEIGHT}
+                  value={getNodeHeight(selectedNode)}
+                  onChange={(event) => setState({ type: "resize_node", nodeId: selectedNode.id, width: getNodeWidth(selectedNode), height: Number(event.target.value) })}
+                />
+              </div>
 
               <label className="field-label">颜色</label>
               <div className="swatches">
                 {colorChoices.map((color) => (
-                  <button
-                    key={color}
-                    className={selectedNode.color === color ? "active" : ""}
-                    style={{ backgroundColor: color }}
-                    onClick={() => setState({ type: "update_node", nodeId: selectedNode.id, patch: { color } })}
-                    aria-label={`设置颜色 ${color}`}
-                  />
+                  <button key={color} className={selectedNode.color === color ? "active" : ""} style={{ backgroundColor: color }} onClick={() => setState({ type: "update_node", nodeId: selectedNode.id, patch: { color } })} aria-label={`设置颜色 ${color}`} />
                 ))}
               </div>
 
@@ -986,13 +1069,7 @@ function App() {
         </aside>
       </section>
 
-      <input
-        ref={openInputRef}
-        className="hidden-input"
-        type="file"
-        accept=".json,.mindmap.json,application/json"
-        onChange={(event) => void openFallback(event.target.files?.[0])}
-      />
+      <input ref={openInputRef} className="hidden-input" type="file" accept=".json,.mindmap.json,application/json" onChange={(event) => void openFallback(event.target.files?.[0])} />
     </main>
   );
 }

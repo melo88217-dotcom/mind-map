@@ -67,6 +67,10 @@ textarea {
   resize: vertical;
 }
 
+.node-text-editor {
+  min-height: 96px;
+}
+
 input:focus,
 textarea:focus,
 select:focus {
@@ -278,6 +282,23 @@ select:focus {
   pointer-events: none;
 }
 
+.resize-handle {
+  cursor: nwse-resize;
+}
+
+.resize-handle rect {
+  fill: var(--accent);
+  opacity: 0.92;
+}
+
+.resize-handle path {
+  fill: none;
+  stroke: #ffffff;
+  stroke-linecap: round;
+  stroke-width: 1.6;
+  pointer-events: none;
+}
+
 .collapse-control {
   cursor: pointer;
 }
@@ -324,6 +345,12 @@ select:focus {
 .swatches button.active {
   outline: 3px solid color-mix(in srgb, var(--accent) 24%, transparent);
   outline-offset: 2px;
+}
+
+.size-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
 }
 
 .node-actions {
