@@ -16,6 +16,12 @@ type MindNode = {
   children: MindNode[];
 };
 
+type GuideLine = {
+  id: string;
+  fromId: string;
+  toId: string;
+};
+
 type LegacyMindDocument = {
   version: 1;
   title?: string;
@@ -24,6 +30,7 @@ type LegacyMindDocument = {
   theme?: ThemeName;
   root?: MindNode;
   roots?: MindNode[];
+  guideLines?: GuideLine[];
 };
 
 type MindDocument = {
@@ -33,6 +40,7 @@ type MindDocument = {
   updatedAt: string;
   theme: ThemeName;
   roots: MindNode[];
+  guideLines: GuideLine[];
 };
 
 type Viewport = {
@@ -85,6 +93,9 @@ type Action =
   | { type: "add_child"; parentId: string }
   | { type: "add_sibling"; nodeId: string }
   | { type: "delete_nodes"; nodeIds: string[] }
+  | { type: "add_guide_line"; fromId: string; toId: string }
+  | { type: "delete_guide_lines_for_node"; nodeId: string }
+  | { type: "create_summary"; sourceIds: string[] }
   | { type: "update_node"; nodeId: string; patch: Partial<Omit<MindNode, "id" | "children">> }
   | { type: "move_nodes"; positions: Record<string, NodePosition>; trackHistory?: boolean }
   | { type: "resize_node"; nodeId: string; width: number; height: number; trackHistory?: boolean }
@@ -183,6 +194,7 @@ function createDocument(): MindDocument {
     updatedAt: new Date().toISOString(),
     theme: "calm",
     roots: [createStarterRoot()],
+    guideLines: [],
   };
 }
 
@@ -209,6 +221,10 @@ function findNode(roots: MindNode[], nodeId: string): MindNode | null {
     if (found) return found;
   }
   return null;
+}
+
+function nodeExists(roots: MindNode[], nodeId: string) {
+  return Boolean(findNode(roots, nodeId));
 }
 
 function isRootNode(roots: MindNode[], nodeId: string) {
@@ -290,6 +306,16 @@ function flattenVisible(roots: MindNode[]) {
   return roots.flatMap((root) => flattenTree(root));
 }
 
+function flattenAllTree(node: MindNode, parentId?: string, nodes: Array<MindNode & { parentId?: string }> = []) {
+  nodes.push({ ...node, parentId });
+  node.children.forEach((child) => flattenAllTree(child, node.id, nodes));
+  return nodes;
+}
+
+function flattenAll(roots: MindNode[]) {
+  return roots.flatMap((root) => flattenAllTree(root));
+}
+
 function collectTreeLinks(node: MindNode, links: Array<{ from: MindNode; to: MindNode }> = []) {
   if (!node.collapsed) {
     node.children.forEach((child) => {
@@ -302,6 +328,19 @@ function collectTreeLinks(node: MindNode, links: Array<{ from: MindNode; to: Min
 
 function collectLinks(roots: MindNode[]) {
   return roots.flatMap((root) => collectTreeLinks(root));
+}
+
+function getGuideLinePath(fromNode: MindNode, toNode: MindNode) {
+  const from = getNodeBounds(fromNode);
+  const to = getNodeBounds(toNode);
+  const targetIsRight = toNode.x >= fromNode.x;
+  const startX = targetIsRight ? from.right : from.left;
+  const endX = targetIsRight ? to.left : to.right;
+  const startY = fromNode.y;
+  const endY = toNode.y;
+  const bend = Math.max(80, Math.abs(endX - startX) * 0.45);
+  const controlOffset = targetIsRight ? bend : -bend;
+  return `M ${startX} ${startY} C ${startX + controlOffset} ${startY}, ${endX - controlOffset} ${endY}, ${endX} ${endY}`;
 }
 
 function normalizeDocument(value: unknown): MindDocument {
@@ -317,6 +356,9 @@ function normalizeDocument(value: unknown): MindDocument {
     updatedAt: parsed.updatedAt || new Date().toISOString(),
     theme: parsed.theme && themes[parsed.theme] ? parsed.theme : "calm",
     roots: roots.map(normalizeNode),
+    guideLines: Array.isArray(parsed.guideLines)
+      ? parsed.guideLines.filter((line) => line?.id && nodeExists(roots, line.fromId) && nodeExists(roots, line.toId) && line.fromId !== line.toId)
+      : [],
   };
 }
 
@@ -450,7 +492,51 @@ function reducer(state: AppState, action: Action): AppState {
       const roots = state.document.roots
         .filter((root) => !nodeIds.has(root.id))
         .map((root) => removeNodesFromTree(root, nodeIds));
-      return pushHistory(state, { ...state.document, roots }, roots[0].id);
+      const guideLines = state.document.guideLines.filter((line) => !nodeIds.has(line.fromId) && !nodeIds.has(line.toId));
+      return pushHistory(state, { ...state.document, roots, guideLines }, roots[0].id);
+    }
+    case "add_guide_line": {
+      if (action.fromId === action.toId) return state;
+      if (!nodeExists(state.document.roots, action.fromId) || !nodeExists(state.document.roots, action.toId)) return state;
+      const exists = state.document.guideLines.some((line) => line.fromId === action.fromId && line.toId === action.toId);
+      if (exists) return state;
+      const guideLines = [...state.document.guideLines, { id: createId(), fromId: action.fromId, toId: action.toId }];
+      return pushHistory(state, { ...state.document, guideLines }, action.toId);
+    }
+    case "delete_guide_lines_for_node": {
+      const guideLines = state.document.guideLines.filter((line) => line.fromId !== action.nodeId && line.toId !== action.nodeId);
+      if (guideLines.length === state.document.guideLines.length) return state;
+      return pushHistory(state, { ...state.document, guideLines });
+    }
+    case "create_summary": {
+      const sourceIds = [...new Set(action.sourceIds)].filter((id) => nodeExists(state.document.roots, id));
+      if (!sourceIds.length) return state;
+      const sourceNodes = sourceIds.flatMap((id) => {
+        const node = findNode(state.document.roots, id);
+        return node ? [node] : [];
+      });
+      const bounds = sourceNodes.reduce(
+        (box, node) => {
+          const nodeBounds = getNodeBounds(node);
+          return {
+            minX: Math.min(box.minX, nodeBounds.left),
+            minY: Math.min(box.minY, nodeBounds.top),
+            maxX: Math.max(box.maxX, nodeBounds.right),
+            maxY: Math.max(box.maxY, nodeBounds.bottom),
+          };
+        },
+        { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity },
+      );
+      const summary = createNode("反向汇总", bounds.maxX + 270, (bounds.minY + bounds.maxY) / 2, "#0f172a");
+      summary.width = 210;
+      summary.height = 92;
+      summary.tags = [`汇总 ${sourceNodes.length} 个单元`];
+      summary.notes = sourceNodes.map((node, index) => `${index + 1}. ${node.text}`).join("\n");
+      const guideLines = [
+        ...state.document.guideLines,
+        ...sourceIds.map((fromId) => ({ id: createId(), fromId, toId: summary.id })),
+      ];
+      return pushHistory(state, { ...state.document, roots: [...state.document.roots, summary], guideLines }, summary.id);
     }
     case "update_node": {
       const roots = updateRoots(state.document.roots, action.nodeId, (node) => ({ ...node, ...action.patch }));
@@ -537,6 +623,9 @@ function App() {
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("就绪");
   const [selectionBox, setSelectionBox] = useState<SelectionBox | null>(null);
+  const [guideLineDraft, setGuideLineDraft] = useState<{ fromId: string } | null>(null);
+  const [inlineEditor, setInlineEditor] = useState<{ nodeId: string; text: string } | null>(null);
+  const [dragAllMode, setDragAllMode] = useState(false);
   const [fileHandle, setFileHandle] = useState<FileHandle | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const openInputRef = useRef<HTMLInputElement | null>(null);
@@ -544,16 +633,36 @@ function App() {
   const resizeRef = useRef<{ nodeId: string; startPointer: NodePosition; startSize: NodeDimensions; before: MindDocument } | null>(null);
   const panRef = useRef<{ startPointer: NodePosition; startViewport: Viewport } | null>(null);
   const selectionRef = useRef<SelectionBox | null>(null);
+  const inlineEditorRef = useRef<HTMLTextAreaElement | null>(null);
+  const inlineEditorCommittedRef = useRef(false);
   const searchRef = useRef<HTMLInputElement | null>(null);
 
   const visibleNodes = useMemo(() => flattenVisible(state.document.roots), [state.document.roots]);
+  const allNodes = useMemo(() => flattenAll(state.document.roots), [state.document.roots]);
   const links = useMemo(() => collectLinks(state.document.roots), [state.document.roots]);
+  const visibleNodeById = useMemo(() => new Map(visibleNodes.map((node) => [node.id, node])), [visibleNodes]);
+  const visibleGuideLines = useMemo(
+    () =>
+      state.document.guideLines.flatMap((line) => {
+        const from = visibleNodeById.get(line.fromId);
+        const to = visibleNodeById.get(line.toId);
+        return from && to ? [{ ...line, from, to }] : [];
+      }),
+    [state.document.guideLines, visibleNodeById],
+  );
   const selectedNode = findNode(state.document.roots, state.selectedNodeId);
   const activeTheme = themes[state.document.theme];
   const selectedIsRoot = isRootNode(state.document.roots, state.selectedNodeId);
   const selectedNodeSet = useMemo(() => new Set(state.selectedNodeIds), [state.selectedNodeIds]);
   const selectedRootCount = state.document.roots.filter((root) => selectedNodeSet.has(root.id)).length;
   const canDeleteSelection = selectedRootCount < state.document.roots.length;
+  const selectedGuideLineCount = state.document.guideLines.filter((line) => line.fromId === state.selectedNodeId || line.toId === state.selectedNodeId).length;
+  const summarySourceIds = useMemo(() => {
+    if (state.selectedNodeIds.length > 1) return state.selectedNodeIds;
+    if (!selectedNode) return [];
+    const descendants = flattenTree(selectedNode).filter((node) => node.id !== selectedNode.id).map((node) => node.id);
+    return descendants.length ? descendants : [selectedNode.id];
+  }, [selectedNode, state.selectedNodeIds]);
   const searchResults = useMemo(() => {
     const query = search.trim().toLowerCase();
     if (!query) return [];
@@ -566,6 +675,62 @@ function App() {
   }, [search, state.document.roots]);
 
   const setState = (action: Action) => dispatch((current) => reducer(current, action));
+
+  function startGuideLineMode() {
+    if (!selectedNode) return;
+    setGuideLineDraft({ fromId: selectedNode.id });
+    setStatus("辅助线模式：请点击要指向的目标单元");
+  }
+
+  function addGuideLineTo(targetNode: MindNode) {
+    if (!guideLineDraft) return false;
+    if (guideLineDraft.fromId === targetNode.id) {
+      setGuideLineDraft(null);
+      setStatus("已取消辅助线：起点和目标不能是同一个单元");
+      return true;
+    }
+    setState({ type: "add_guide_line", fromId: guideLineDraft.fromId, toId: targetNode.id });
+    setGuideLineDraft(null);
+    setStatus("已添加辅助线");
+    return true;
+  }
+
+  function createReverseSummary() {
+    if (!summarySourceIds.length) return;
+    setState({ type: "create_summary", sourceIds: summarySourceIds });
+    setStatus(`已汇总 ${summarySourceIds.length} 个单元`);
+  }
+
+  function toggleDragAllMode() {
+    setDragAllMode((enabled) => {
+      setStatus(enabled ? "已退出整体拖拽模式" : "整体拖拽模式：拖任意单元即可移动全部单元");
+      return !enabled;
+    });
+  }
+
+  function startInlineEdit(node: MindNode) {
+    inlineEditorCommittedRef.current = false;
+    setInlineEditor({ nodeId: node.id, text: node.text });
+    if (!selectedNodeSet.has(node.id)) setState({ type: "select_node", nodeId: node.id });
+  }
+
+  function commitInlineEdit() {
+    if (!inlineEditor || inlineEditorCommittedRef.current) return;
+    inlineEditorCommittedRef.current = true;
+    const nextText = inlineEditor.text.trim() || "未命名节点";
+    const currentNode = findNode(state.document.roots, inlineEditor.nodeId);
+    if (currentNode && currentNode.text !== nextText) {
+      setState({ type: "update_node", nodeId: inlineEditor.nodeId, patch: { text: nextText } });
+      setStatus("已更新单元文字");
+    }
+    setInlineEditor(null);
+  }
+
+  function cancelInlineEdit() {
+    inlineEditorCommittedRef.current = true;
+    setInlineEditor(null);
+    setStatus("已取消单元内编辑");
+  }
 
   function clientToWorld(clientX: number, clientY: number) {
     const rect = svgRef.current?.getBoundingClientRect();
@@ -711,6 +876,23 @@ function App() {
   }
 
   useEffect(() => {
+    if (!inlineEditor) return;
+    inlineEditorRef.current?.focus();
+    inlineEditorRef.current?.select();
+  }, [inlineEditor?.nodeId]);
+
+  useEffect(() => {
+    if (!inlineEditor) return;
+    function onOutsidePointerDown(event: PointerEvent) {
+      const target = event.target;
+      if (target instanceof Element && target.closest(".inline-node-editor")) return;
+      commitInlineEdit();
+    }
+    window.addEventListener("pointerdown", onOutsidePointerDown, true);
+    return () => window.removeEventListener("pointerdown", onOutsidePointerDown, true);
+  }, [inlineEditor, state.document.roots]);
+
+  useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       const target = event.target as HTMLElement;
       const isTyping = ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
@@ -742,11 +924,15 @@ function App() {
       } else if (!isTyping && event.key === "/") {
         event.preventDefault();
         searchRef.current?.focus();
+      } else if (!isTyping && event.key === "Escape" && guideLineDraft) {
+        event.preventDefault();
+        setGuideLineDraft(null);
+        setStatus("已退出辅助线模式");
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [state.selectedNodeId, state.selectedNodeIds, state.viewport.scale, state.document, fileHandle]);
+  }, [state.selectedNodeId, state.selectedNodeIds, state.viewport.scale, state.document, fileHandle, guideLineDraft]);
 
   useEffect(() => {
     function onPointerMove(event: PointerEvent) {
@@ -854,6 +1040,18 @@ function App() {
               {state.selectedNodeIds.length > 1 ? `删除选中 ${state.selectedNodeIds.length} 个` : "删除节点"}
             </button>
             <button onClick={() => setState({ type: "auto_layout" })}>自动布局</button>
+            <button onClick={createReverseSummary} disabled={!summarySourceIds.length} title="框选多个单元后汇总；只选父单元时汇总其展开子树">
+              反向汇总{summarySourceIds.length > 1 ? ` ${summarySourceIds.length}` : ""}
+            </button>
+            <button className={dragAllMode ? "active-tool" : ""} onClick={toggleDragAllMode} title="开启后拖任意单元都会移动全部单元">
+              整体拖拽
+            </button>
+            <button className={guideLineDraft ? "active-tool" : ""} onClick={startGuideLineMode} disabled={!selectedNode} title="先选起点，再点击目标单元">
+              辅助线
+            </button>
+            <button onClick={() => setState({ type: "delete_guide_lines_for_node", nodeId: state.selectedNodeId })} disabled={!selectedGuideLineCount}>
+              清除辅助线{selectedGuideLineCount ? ` ${selectedGuideLineCount}` : ""}
+            </button>
           </div>
 
           <div className="tool-group">
@@ -895,6 +1093,15 @@ function App() {
             onPointerDown={(event) => {
               const target = event.target as Element;
               if (!target.closest(".mind-node")) {
+                if (inlineEditor) {
+                  commitInlineEdit();
+                  return;
+                }
+                if (guideLineDraft) {
+                  setGuideLineDraft(null);
+                  setStatus("已退出辅助线模式");
+                  return;
+                }
                 if (event.altKey || event.button === 1) {
                   panRef.current = { startPointer: { x: event.clientX, y: event.clientY }, startViewport: state.viewport };
                   return;
@@ -910,6 +1117,9 @@ function App() {
               <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
                 <path d="M 32 0 L 0 0 0 32" fill="none" stroke={activeTheme.grid} strokeWidth="1" />
               </pattern>
+              <marker id="guide-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M 0 0 L 10 5 L 0 10 z" />
+              </marker>
             </defs>
             <rect width="100%" height="100%" fill="url(#grid)" />
             <g className="viewport-layer" transform={`translate(${state.viewport.x} ${state.viewport.y}) scale(${state.viewport.scale})`}>
@@ -936,36 +1146,71 @@ function App() {
                 );
               })}
 
+              {visibleGuideLines.map((line) => (
+                <path
+                  key={line.id}
+                  className="guide-line"
+                  d={getGuideLinePath(line.from, line.to)}
+                  markerEnd="url(#guide-arrow)"
+                />
+              ))}
+
               {visibleNodes.map((node) => {
                 const selected = selectedNodeSet.has(node.id);
                 const width = getNodeWidth(node);
                 const height = getNodeHeight(node);
-                const titleLines = wrapText(node.text, Math.max(6, Math.floor((width - 36) / 13)), Math.max(1, Math.floor((height - 36) / 20)));
                 const meta = node.tags.slice(0, 2).join(" / ") || (node.children.length ? `${node.children.length} 个子节点` : "可继续扩展");
                 const metaLine = wrapText(meta, Math.max(6, Math.floor((width - 36) / 11)), 1)[0];
+                const isEditing = inlineEditor?.nodeId === node.id;
                 return (
                   <g
                     key={node.id}
                     className={`mind-node ${selected ? "selected" : ""}`}
                     transform={`translate(${node.x - width / 2} ${node.y - height / 2})`}
+                    onDoubleClick={(event) => {
+                      event.stopPropagation();
+                      startInlineEdit(node);
+                    }}
                     onPointerDown={(event) => {
                       event.stopPropagation();
-                      const ids = selectedNodeSet.has(node.id) ? state.selectedNodeIds : [node.id];
-                      if (!selectedNodeSet.has(node.id)) setState({ type: "select_node", nodeId: node.id });
+                      if (addGuideLineTo(node)) return;
+                      const ids = dragAllMode ? allNodes.map((visibleNode) => visibleNode.id) : selectedNodeSet.has(node.id) ? state.selectedNodeIds : [node.id];
+                      if (!dragAllMode && !selectedNodeSet.has(node.id)) setState({ type: "select_node", nodeId: node.id });
                       const startNodes = Object.fromEntries(
-                        visibleNodes.filter((visibleNode) => ids.includes(visibleNode.id)).map((visibleNode) => [visibleNode.id, { x: visibleNode.x, y: visibleNode.y }]),
+                        allNodes.filter((visibleNode) => ids.includes(visibleNode.id)).map((visibleNode) => [visibleNode.id, { x: visibleNode.x, y: visibleNode.y }]),
                       );
                       dragRef.current = { ids, startPointer: { x: event.clientX, y: event.clientY }, startNodes, before: cloneDocument(state.document) };
                     }}
                   >
                     <rect width={width} height={height} rx="8" fill="#ffffff" stroke={selected ? activeTheme.accent : "#cbd5e1"} strokeWidth={selected ? 3 : 1.5} />
                     <rect width="8" height={height} rx="4" fill={node.color} />
-                    <text x="20" y="28" className="node-title">
-                      {titleLines.map((line, index) => (
-                        <tspan key={`${line}-${index}`} x="20" dy={index === 0 ? 0 : 20}>{line}</tspan>
-                      ))}
-                    </text>
-                    <text x="20" y={height - 18} className="node-meta">{metaLine}</text>
+                    <foreignObject x="16" y="10" width={width - 32} height={height - 20} className={isEditing ? "node-editor-object" : "node-content-object"}>
+                      {isEditing ? (
+                        <textarea
+                          ref={inlineEditorRef}
+                          className="inline-node-editor"
+                          value={inlineEditor?.text ?? ""}
+                          onBlur={commitInlineEdit}
+                          onChange={(event) => setInlineEditor({ nodeId: node.id, text: event.target.value })}
+                          onKeyDown={(event) => {
+                            event.stopPropagation();
+                            if (event.key === "Escape") {
+                              event.preventDefault();
+                              cancelInlineEdit();
+                            } else if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                              event.preventDefault();
+                              commitInlineEdit();
+                            }
+                          }}
+                          onPointerDown={(event) => event.stopPropagation()}
+                        />
+                      ) : (
+                        <div className="node-content">
+                          <div className="node-title-text">{node.text || "未命名节点"}</div>
+                          <div className="node-meta-text">{metaLine}</div>
+                        </div>
+                      )}
+                    </foreignObject>
                     {node.children.length ? (
                       <g
                         className="collapse-control"
